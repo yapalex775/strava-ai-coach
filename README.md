@@ -2,7 +2,7 @@
 
 When you post a new Strava activity, a Strava webhook triggers this app. It looks at your recent training, asks Claude for a next-workout suggestion, and emails it to you.
 
-It's a learning project. The build plan is in [docs/PLAN.md](docs/PLAN.md), and the conventions are in [CLAUDE.md](CLAUDE.md).
+It's a learning project. The build plan is in [docs/PLAN.md](docs/PLAN.md), the conventions are in [CLAUDE.md](CLAUDE.md), and the reasoning behind design choices is in the [decision log](docs/decisions.md).
 
 > **Strava data and AI:** until Strava gives written guidance, real Strava API data is never sent to the AI. Development uses generated (synthetic) training data. See "Hard constraints" in CLAUDE.md.
 

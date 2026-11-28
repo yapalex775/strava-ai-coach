@@ -39,7 +39,7 @@ Strava's API policy (as of late 2026) prohibits using Strava API data in AI appl
 | Queue | SQS (+DLQ) in AWS; LocalStack locally |
 | AI | Anthropic API (`@anthropic-ai/sdk`): Sonnet for suggestions, Haiku for cheap steps, behind the `LLMClient` port |
 | MCP | `@modelcontextprotocol/sdk`; our own server in `src/adapters/inbound/mcp/` |
-| Notifications | Email via Amazon SES (SESv2 API, `@aws-sdk/client-sesv2`) behind the `Notifier` port; LocalStack SES locally |
+| Notifications | Per-user channels (`notification_channels`). Email via Amazon SES (SESv2 API, `@aws-sdk/client-sesv2`) now; SMS/push later. One `Notifier` adapter per channel; LocalStack SES locally |
 | Cloud | AWS: API Gateway HTTP API → Lambda (API), SQS → Lambda (worker), RDS MySQL, Secrets Manager, CloudWatch |
 | IaC | Terraform, S3 backend with `use_lockfile = true` |
 | CI/CD | GitHub Actions, OIDC to AWS (no long-lived keys) |
@@ -55,8 +55,8 @@ The core (domain + application) knows nothing about HTTP, Lambda, SQS, MySQL, An
 src/
   domain/                 # pure logic, no I/O: training load (acute/chronic/ratio), safety rules, entities
   application/
-    ports/                # interfaces: TrainingDataProvider, LLMClient, Notifier, JobQueue, repositories, Clock
-    use-cases/            # e.g. recordWebhookEvent, generateSuggestion, handleDeauthorization
+    ports/                # interfaces: TrainingDataProvider, LLMClient, Notifier (one per channel), JobQueue, repositories, Clock
+    use-cases/            # e.g. recordWebhookEvent, generateSuggestion, notifyAthlete, handleDeauthorization
   adapters/
     inbound/              # drive the core
       http/               # Hono app: OAuth routes, webhook GET (handshake) + POST (enqueue only)
@@ -73,8 +73,9 @@ src/
 migrations/               # Kysely migrations
 tests/                    # unit/ integration/ evals/
 docker/                   # local config for mysql and localstack
-infra/                    # modules/{network,db,queue,compute,secrets,monitoring}  envs/{dev,prod}
-docs/PLAN.md
+infra/                    # modules/{network,db,queue,compute,secrets,email,monitoring}  envs/{dev,prod}
+docs/PLAN.md              # phased build plan
+docs/decisions.md         # decision log: who decided what, and why
 ```
 
 ## Commands
@@ -97,13 +98,15 @@ ngrok http --url=<your-static-domain> 8000   # expose webhook locally
 - **Webhook handler:** GET echoes `{"hub.challenge": ...}` only after a timing-safe check of `hub.verify_token`. POST does an idempotent insert into `webhook_events`, enqueues, and returns 200 quickly (under 2 seconds). No AI or Strava calls inside the request.
 - **Idempotency:** unique key on `webhook_events (subscription_id, object_id, aspect_type, event_time)` with `INSERT ... ON DUPLICATE KEY UPDATE`.
 - **Lambda:** handlers in `src/entrypoints/` stay thin (parse event → call use case → map result). Create DB pools and SDK clients outside the handler so warm invocations reuse them. Worker uses SQS partial batch responses (`batchItemFailures`) and a capped maximum concurrency to protect MySQL.
-- **Email (SES):** send from an address at a verified **domain** identity with DKIM, never from a Gmail/Outlook address (their DMARC policy makes SES-sent mail fail or land in spam). While the SES account is in the sandbox, recipients must be verified too. Feedback links (👍/👎) carry a signed, expiring token and open a page whose button POSTs the vote, because email security scanners automatically follow GET links. Never log message bodies or recipient addresses.
+- **Email (SES):** send from an address at a verified **domain** identity with DKIM, never from a Gmail/Outlook address (their DMARC policy makes SES-sent mail fail or land in spam). While the SES account is in the sandbox, recipients must be verified too.
+- **Notifications:** send only to `notification_channels` rows that are enabled **and** verified (`verified_at` set). Adding an email triggers a verification link first. New channels (SMS, push) are a new `Notifier` adapter plus a registry entry; the core doesn't change. Feedback links (👍/👎) carry a signed, expiring token and open a page whose button POSTs the vote, because email security scanners automatically follow GET links. Never log message bodies or recipient addresses.
 - **AI output** must validate against a Zod schema. Log model, prompt version, tokens, latency and cost to `ai_calls`. Safety: no medical advice; suggest reducing intensity when the acute:chronic load ratio is above about 1.5.
 - **Secrets** come only from env vars or Secrets Manager. Never commit `.env` or `*.tfvars` with real values; keep `.env.example` current. OAuth tokens are encrypted at rest.
 - **DB:** `utf8mb4`, `DECIMAL` for money. Run `EXPLAIN ANALYZE` on new queries, and show the plan in the PR when adding an index. Migrations must be reversible (every `up` has a working `down`).
 - **Tests:** unit tests use in-memory fakes for ports (Strava, LLM, notifier, queue). CI never calls the real LLM, except the nightly eval workflow.
 - **Dependencies:** pnpm refuses package versions newer than 7 days (`minimumReleaseAge`) to reduce supply-chain risk. Don't bypass it without a reason.
 - **Cost guards:** per-user daily AI call cap; Anthropic Console spend limit; AWS Budget alarm; no NAT Gateway in dev.
+- **Decisions:** record notable design decisions in `docs/decisions.md` (index row + entry). Mark them **Owner** or **Claude → accepted**; when the owner decides, ask for their reasoning rather than inventing it.
 - Keep PRs small and phase-scoped. Follow `docs/PLAN.md` order unless the owner says otherwise.
 
 ## Current status

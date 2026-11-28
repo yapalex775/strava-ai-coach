@@ -43,7 +43,7 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 2. **Strava app:** strava.com/settings/api. Set the Authorization Callback Domain to `localhost`.
 3. **Repo skeleton:** hexagonal layout from `CLAUDE.md`. `package.json`, `tsconfig.json`, `biome.json`, Vitest, `.env.example`, `.gitignore`, `.pre-commit-config.yaml` (Biome, tsc, detect-secrets; terraform fmt added in Phase 4). A `/health` route proves the Hono app runs both locally and as a Lambda handler.
 4. **Docker Compose:** `mysql:8.4` (slow log on) and `localstack` (SQS queue + DLQ created on startup). The API and worker run on the host with `pnpm dev` / `pnpm dev:worker` for fast reloads; they are Lambda functions in AWS, not containers.
-5. **OAuth:** `/auth/strava` → consent (`activity:read_all`) → `/auth/callback` → store encrypted tokens. Implement refresh (access tokens last about 6 hours).
+5. **OAuth:** `/auth/strava` → consent (`activity:read_all`) → `/auth/callback` → store encrypted tokens. Implement refresh (access tokens last about 6 hours). Strava OAuth is also the sign-in: the callback sets a signed, HTTP-only session cookie; there's no separate account system (decision D-008).
 6. **Webhook:**
    - `GET /webhooks/strava`: timing-safe check of `hub.verify_token`, return `{"hub.challenge": "<value>"}` with status 200.
    - `POST /webhooks/strava`: idempotent insert, enqueue, return 200.
@@ -57,7 +57,7 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 
 ## Phase 2: MySQL schema and query optimization (primary learning goal)
 
-**Tables:** `athletes`, `oauth_tokens`, `webhook_events`, `activities_cache`, `suggestions`, `suggestion_feedback`, `ai_calls`.
+**Tables:** `athletes`, `oauth_tokens`, `notification_channels`, `webhook_events`, `activities_cache`, `suggestions`, `suggestion_feedback`, `ai_calls`.
 
 ### 2a. Schema practices
 
@@ -68,6 +68,7 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 | Partitioning for retention | `activities_cache PARTITION BY RANGE (TO_DAYS(fetched_at))`; daily job runs `DROP PARTITION` for anything older than 7 days (instant, unlike `DELETE`). Lesson: every unique key must include the partition column. |
 | Concurrency | Token refresh uses `SELECT … FOR UPDATE` or a `version` column (optimistic locking) |
 | Types | `utf8mb4`; `DECIMAL(10,6)` for AI cost; `JSON` for raw AI output plus a generated column with an index on queried fields |
+| Extensible categories | `notification_channels.channel` is `VARCHAR(20)` + `CHECK`, not `ENUM`: adding `'sms'` later changes a constraint instead of rebuilding the table. Exercise: time both `ALTER`s on a 1M-row table (D-009) |
 | Observability | `slow_query_log=ON`, `long_query_time=0.5`; `performance_schema`; `sys.statements_with_full_table_scans` |
 | App side | `mysql2` pool created outside the Lambda handler (small `connectionLimit`, since each warm Lambda keeps its own pool); avoid N+1 queries; reversible Kysely migrations tested in CI |
 
@@ -110,7 +111,7 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 6. The worker's agent acts as an **MCP client**: it connects to the server, lets Claude choose tools, then returns the validated suggestion.
 7. Connect the same server to **Claude Desktop / Claude Code** to ask questions about your own training.
 8. **Existing MCP servers for operations:** GitHub, HashiCorp Terraform, AWS Labs (CloudWatch, cost), MySQL with a **read-only** DB user.
-9. **Notifications:** email via Amazon SES behind the `Notifier` port. Locally, add `ses` to LocalStack's services and read sent mail from its `/_aws/ses` endpoint, so no real email is sent. 👍/👎 links carry a signed, expiring token and open a confirm page whose button POSTs to `suggestion_feedback` (email scanners pre-fetch GET links, which would record fake votes). This feedback becomes eval data.
+9. **Notifications:** per-user settings (decision D-009). `GET/POST /settings/notifications` (session required) lets an athlete add an email; we send a verification link (signed, expiring token, confirmed by POST) and set `verified_at`. The `notifyAthlete` use case sends through every enabled, verified channel via a channel → `Notifier` registry, so SMS or push later is one new adapter. Email goes via Amazon SES. Locally, add `ses` to LocalStack's services and read sent mail from its `/_aws/ses` endpoint, so no real email is sent. 👍/👎 links carry a signed, expiring token and open a confirm page whose button POSTs to `suggestion_feedback` (email scanners pre-fetch GET links, which would record fake votes). This feedback becomes eval data.
    - **Real sending needs a domain you own** (verified SES domain identity with DKIM and a custom MAIL FROM). Sending "From" a Gmail address through SES fails Gmail's DMARC policy.
    - The SES account starts in the **sandbox**: you can send only to verified addresses or domains (or the SES mailbox simulator). For a single-athlete app, verifying your own address is enough; production access can wait.
 10. **Cost guards:** log tokens, cost and latency to `ai_calls`; per-user daily cap; Anthropic Console spend limit.
@@ -135,6 +136,7 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
    - `compute`: API Gateway HTTP API → API Lambda; SQS event source mapping → worker Lambda (Node.js 24, arm64, esbuild bundles, `ReportBatchItemFailures`, maximum concurrency about 2 so MySQL isn't flooded; no RDS Proxy needed at this scale)
    - `secrets`: Strava, Anthropic, token-encryption key, feedback-link signing key
    - `email`: SES domain identity (DKIM + custom MAIL FROM DNS records), configuration set, and a worker IAM policy scoped to that identity
+   - `api domain`: ACM certificate for `api.<domain>` in ap-southeast-2 (HTTP APIs are regional), validated by a Route 53 DNS record and renewed automatically; API Gateway custom domain with TLS 1.2 minimum and an API mapping; Route 53 alias record; default `execute-api` endpoint disabled so the custom domain is the only way in
    - `monitoring`: alarms for DLQ depth, 5xx rate, worker errors, AI spend; AWS Budget alarm
 3. **Environments:** `infra/envs/dev` and `infra/envs/prod` (separate state).
 4. **Learn:** `plan` diffs, `import`, `moved` blocks, `for_each`, variables and outputs, `tflint`, `checkov` or `trivy`.
