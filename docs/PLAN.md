@@ -1,6 +1,8 @@
 # Build Plan: strava-ai-coach
 
-AI workout suggestions triggered by Strava webhooks. Learning goals: webhooks and async processing, MySQL, MCP, Terraform, CI/CD.
+AI workout suggestions triggered by Strava webhooks.
+
+**Learning goals.** Primary: **database optimization** (Phase 2 lab) and **AI in CI/CD** (Phase 5). Also new: MCP and Terraform. Webhooks, async processing, MySQL basics and CI/CD are already familiar, so those parts are built, not studied.
 
 ---
 
@@ -26,10 +28,10 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
                                                 MySQL (event log,                   ├─ provider.getRecent(28d)
                                                 idempotency)                        ├─ AI agent ⇄ MCP server (tools)
                                                                                     ├─ save suggestion + ai_calls row
-                                                                                    └─ notify (Telegram)
+                                                                                    └─ notify (SES email)
 ```
 
-- **Hexagonal (ports and adapters).** The API Lambda and the worker Lambda are *inbound adapters*. MySQL, SQS, Anthropic, Telegram and the training-data providers are *outbound adapters* behind ports. Locally, the same use cases run behind a Hono server and a small SQS polling loop instead of Lambda. See `CLAUDE.md` for the folder layout and dependency rule.
+- **Hexagonal (ports and adapters).** The API Lambda and the worker Lambda are *inbound adapters*. MySQL, SQS, Anthropic, SES and the training-data providers are *outbound adapters* behind ports. Locally, the same use cases run behind a Hono server and a small SQS polling loop instead of Lambda. See `CLAUDE.md` for the folder layout and dependency rule.
 - Webhook POSTs have **no signature**. Verify `subscription_id`, then use the event only as a hint to fetch fresh data.
 - **Analysis window:** time-based, not count-based. Acute load = last 7 days; chronic load = last 28 days; plus the activity that triggered the event. Fetch on demand (one list call with `after=` and `per_page=100`) instead of storing long-term.
 
@@ -53,9 +55,11 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 
 ---
 
-## Phase 2: MySQL design and tuning (ongoing)
+## Phase 2: MySQL schema and query optimization (primary learning goal)
 
 **Tables:** `athletes`, `oauth_tokens`, `webhook_events`, `activities_cache`, `suggestions`, `suggestion_feedback`, `ai_calls`.
+
+### 2a. Schema practices
 
 | Practice | Where |
 |---|---|
@@ -67,7 +71,25 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 | Observability | `slow_query_log=ON`, `long_query_time=0.5`; `performance_schema`; `sys.statements_with_full_table_scans` |
 | App side | `mysql2` pool created outside the Lambda handler (small `connectionLimit`, since each warm Lambda keeps its own pool); avoid N+1 queries; reversible Kysely migrations tested in CI |
 
-**Exercise:** seed 1M synthetic rows, then benchmark key queries before and after adding indexes. Record the results in `docs/db-notes.md`.
+### 2b. Optimization lab
+
+**Setup:** a seed script (`pnpm db:seed --rows 1000000`) generates synthetic athletes, activities, webhook events and AI calls with **skewed** distributions (a few heavy athletes, many light ones). Skew matters because the optimizer chooses plans from cardinality statistics, and uniform fake data hides real problems.
+
+**Method for every exercise:** write the query → measure (`EXPLAIN ANALYZE`, wall time, rows examined) → change one thing → measure again → record before/after in `docs/db-notes.md`. Measure warm and cold cache separately; the second run of a query is often fast only because pages are already in the buffer pool.
+
+1. **Reading plans:** `EXPLAIN FORMAT=TREE` vs `EXPLAIN ANALYZE`. Access types (`ALL` → `index` → `range` → `ref` → `eq_ref` → `const`), estimated vs actual rows, `filtered`, and `Extra` (`Using filesort`, `Using temporary`, `Using index` = covering, `Using index condition` = index condition pushdown).
+2. **Composite index column order:** leftmost-prefix rule; equality columns first, then the range column; a range ends the usable prefix; an index that matches `ORDER BY` removes the filesort.
+3. **InnoDB clustering:** the primary key *is* the table; secondary indexes store the PK. Covering indexes. Auto-increment vs random UUIDv4 keys (page splits) vs UUIDv7 in `BINARY(16)`. Benchmark insert speed.
+4. **Index killers and fixes:** functions on columns (`DATE(start_date) = ...`), implicit type conversion, leading-wildcard `LIKE`, `OR` across columns (index merge vs `UNION`). Fixes: rewrite as a range, functional indexes, generated columns.
+5. **Selectivity and statistics:** cardinality, `ANALYZE TABLE`, histograms for unindexed columns, and why ignoring a low-selectivity index can be the right choice.
+6. **Pagination:** `OFFSET` vs keyset (`WHERE (start_date, id) < (?, ?)`) at page 1 vs page 5,000.
+7. **Finding slow queries in the wild:** slow log + `pt-query-digest` (Percona Toolkit via Docker); `performance_schema.events_statements_summary_by_digest`; `sys.statements_with_full_table_scans`, `sys.schema_unused_indexes`, `sys.schema_redundant_indexes`.
+8. **Cost of indexes:** insert throughput with 0, 3 and 6 secondary indexes; invisible indexes (`ALTER TABLE ... ALTER INDEX ... INVISIBLE`) to test a drop safely.
+9. **Joins and N+1:** nested-loop vs hash join in plans, indexes on join columns, spotting N+1 from query logs.
+10. **Locking:** `SELECT ... FOR UPDATE` with and without a usable index (next-key/gap locks lock far more rows without one). Reproduce a deadlock with two sessions; read `SHOW ENGINE INNODB STATUS` and `performance_schema.data_locks`.
+11. **Partitioning:** partition pruning in `EXPLAIN`; `DROP PARTITION` vs `DELETE` timing for the 7-day purge.
+
+**Rule:** any PR that adds an index shows the before/after `EXPLAIN ANALYZE` in its description (and, after Phase 5, the CI query-plan report shows it automatically).
 
 ---
 
@@ -88,16 +110,18 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 6. The worker's agent acts as an **MCP client**: it connects to the server, lets Claude choose tools, then returns the validated suggestion.
 7. Connect the same server to **Claude Desktop / Claude Code** to ask questions about your own training.
 8. **Existing MCP servers for operations:** GitHub, HashiCorp Terraform, AWS Labs (CloudWatch, cost), MySQL with a **read-only** DB user.
-9. **Notifications:** Telegram bot. Include 👍/👎 links that write to `suggestion_feedback`; this becomes eval data.
+9. **Notifications:** email via Amazon SES behind the `Notifier` port. Locally, add `ses` to LocalStack's services and read sent mail from its `/_aws/ses` endpoint, so no real email is sent. 👍/👎 links carry a signed, expiring token and open a confirm page whose button POSTs to `suggestion_feedback` (email scanners pre-fetch GET links, which would record fake votes). This feedback becomes eval data.
+   - **Real sending needs a domain you own** (verified SES domain identity with DKIM and a custom MAIL FROM). Sending "From" a Gmail address through SES fails Gmail's DMARC policy.
+   - The SES account starts in the **sandbox**: you can send only to verified addresses or domains (or the SES mailbox simulator). For a single-athlete app, verifying your own address is enough; production access can wait.
 10. **Cost guards:** log tokens, cost and latency to `ai_calls`; per-user daily cap; Anthropic Console spend limit.
 
-**Done when:** a new activity produces a Telegram message with a sensible suggestion, and the reasoning can be inspected via MCP from Claude Desktop.
+**Done when:** a new activity produces an email (LocalStack locally, real SES once the domain is verified) with a sensible suggestion, and the reasoning can be inspected via MCP from Claude Desktop.
 
 ---
 
 ## Phase 4: Terraform (week 3)
 
-**Deferred by the owner.** Open decision to settle at the start of this phase: a Lambda that reaches private RDS must be VPC-attached, and then it has no internet access (Strava, Anthropic, Telegram) without NAT. Interface VPC endpoints cost about $7/month each per AZ, so they don't solve it cheaply. Options:
+**Deferred by the owner.** Open decision to settle at the start of this phase: a Lambda that reaches private RDS must be VPC-attached, and then it has no internet access (Strava, Anthropic, and the SES API) without NAT. Interface VPC endpoints cost about $7/month each per AZ, so they don't solve it cheaply. Options:
 
 - **NAT instance** (t4g.nano, about $3–4/month): simplest code, teaches VPC routing. Current front-runner for dev.
 - **Split worker:** a non-VPC Lambda makes external calls and invokes a VPC Lambda for DB access. No NAT, more moving parts.
@@ -109,7 +133,8 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
    - `db`: RDS MySQL 8.4, parameter group (slow log), backups, private access only
    - `queue`: SQS + DLQ (`maxReceiveCount` about 5; visibility timeout at least 6× the worker timeout)
    - `compute`: API Gateway HTTP API → API Lambda; SQS event source mapping → worker Lambda (Node.js 24, arm64, esbuild bundles, `ReportBatchItemFailures`, maximum concurrency about 2 so MySQL isn't flooded; no RDS Proxy needed at this scale)
-   - `secrets`: Strava, Anthropic, Telegram, token-encryption key
+   - `secrets`: Strava, Anthropic, token-encryption key, feedback-link signing key
+   - `email`: SES domain identity (DKIM + custom MAIL FROM DNS records), configuration set, and a worker IAM policy scoped to that identity
    - `monitoring`: alarms for DLQ depth, 5xx rate, worker errors, AI spend; AWS Budget alarm
 3. **Environments:** `infra/envs/dev` and `infra/envs/prod` (separate state).
 4. **Learn:** `plan` diffs, `import`, `moved` blocks, `for_each`, variables and outputs, `tflint`, `checkov` or `trivy`.
@@ -122,6 +147,7 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 
 **On pull request:**
 
+- `pre-commit run --all-files` (enforces the hooks even for anyone who skipped `pre-commit install` or used `--no-verify`)
 - `biome ci`, `tsc --noEmit`, unit tests (all external calls faked)
 - Integration tests against a `mysql:8.4` service container; run migrations up, down and up again
 - `terraform fmt -check`, `validate`, `tflint`, `checkov`; post `plan` output as a PR comment
@@ -137,7 +163,20 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 
 **Auth:** GitHub OIDC → AWS IAM role. No stored AWS keys.
 
-**Nightly:** an LLM eval workflow runs about 20 fixed training scenarios against the real model and checks the output against rules (e.g. no hard session after 3 hard days, schema valid).
+### AI in the pipeline (primary learning goal)
+
+There are two different things here: **testing the AI feature itself** (evals) and **using AI to help ship code** (review, plan analysis). Build the deterministic part of each first, then add the model on top.
+
+1. **Eval suite** (`tests/evals/`): about 20 fixed synthetic training scenarios. Each run checks:
+   - *Deterministic rules:* output matches the Zod schema; no hard session after 3 hard days; acute:chronic ratio above 1.5 → reduced intensity; no medical advice.
+   - *LLM-as-judge:* Haiku scores quality against a written rubric. Learn its limits: judge drift, position bias, and why rubrics need examples.
+   - Results compared with a committed baseline (`tests/evals/baseline.json`); a drop in pass rate fails the job.
+2. **Eval gate on PRs:** runs only when prompts, output schemas or domain safety rules change (`paths:` filter), so ordinary PRs cost nothing. Hard cap on calls per run; cost and token totals written to the job summary.
+3. **Nightly eval:** the full suite against the current model, to catch model or provider drift. Opens a GitHub issue on regression.
+4. **Query-plan report on migration PRs** (ties to Phase 2): when `migrations/` changes, CI seeds MySQL, runs `EXPLAIN ANALYZE` on a list of key queries (`tests/perf/queries.sql`) before and after the migration, and posts the diff as a PR comment. Then Claude summarizes what changed and why it matters (e.g. "query X now avoids a filesort").
+5. **Claude Code GitHub Action** for PR review, told to check the hexagonal dependency rule, Strava compliance and migration reversibility.
+
+**Security for AI in CI:** PR titles, bodies and diffs are untrusted input to the model (prompt injection), so AI jobs get read-only `permissions:` and no deploy credentials. Never run AI jobs with secrets on `pull_request_target`. Use a separate Anthropic API key for CI with its own spend limit. Evals use synthetic data only, and logs passed to a model must not contain Strava data or secrets.
 
 ---
 
@@ -159,4 +198,4 @@ Strava ──POST event──▶ API Gateway (HTTP API) ──▶ API Lambda ─
 
 ## Suggested order
 
-Webhook + OAuth locally → MySQL schema → mocked AI → real AI → MCP → notifications → Terraform (dev) → CI/CD → prod → hardening. Contact Strava now.
+Webhook + OAuth locally → MySQL schema → mocked AI → real AI → MCP → email notifications → Terraform (dev) → CI/CD → prod → hardening. Contact Strava now.

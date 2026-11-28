@@ -6,7 +6,13 @@ Context for Claude Code. Read this first, then `docs/PLAN.md` for the phased bui
 
 **strava-ai-coach**: a learning project. When a user posts a new Strava activity, a Strava webhook triggers the app. The app pulls the user's recent training, asks an LLM (Claude) for a next-workout suggestion, and sends the user a notification.
 
-The owner is building this to get hands-on experience with: webhooks and async processing, MySQL design and tuning, MCP (Model Context Protocol), Terraform, and CI/CD with GitHub Actions. **Teach as you go:** when you introduce a concept from that list, explain briefly why it's done that way.
+**Learning goals.** The owner already knows webhooks, async processing, MySQL fundamentals and CI/CD, so skip the basics there. What they want to learn:
+
+1. **Database optimization (primary):** indexing strategy, reading query plans, finding and fixing slow queries, locking and concurrency. See the Phase 2 lab in PLAN.md.
+2. **AI in CI/CD (primary):** eval gates for prompt changes, AI review, AI-assisted query-plan review. See Phase 5 in PLAN.md.
+3. Also new: MCP (Model Context Protocol) and Terraform.
+
+**Teach as you go** on these: explain *why*, and prefer measurements (`EXPLAIN ANALYZE` before/after, timings, rows examined) over assertions.
 
 ## Hard constraints: Strava API compliance
 
@@ -33,7 +39,7 @@ Strava's API policy (as of late 2026) prohibits using Strava API data in AI appl
 | Queue | SQS (+DLQ) in AWS; LocalStack locally |
 | AI | Anthropic API (`@anthropic-ai/sdk`): Sonnet for suggestions, Haiku for cheap steps, behind the `LLMClient` port |
 | MCP | `@modelcontextprotocol/sdk`; our own server in `src/adapters/inbound/mcp/` |
-| Notifications | Telegram bot first (behind the `Notifier` port) |
+| Notifications | Email via Amazon SES (SESv2 API, `@aws-sdk/client-sesv2`) behind the `Notifier` port; LocalStack SES locally |
 | Cloud | AWS: API Gateway HTTP API → Lambda (API), SQS → Lambda (worker), RDS MySQL, Secrets Manager, CloudWatch |
 | IaC | Terraform, S3 backend with `use_lockfile = true` |
 | CI/CD | GitHub Actions, OIDC to AWS (no long-lived keys) |
@@ -41,7 +47,7 @@ Strava's API policy (as of late 2026) prohibits using Strava API data in AI appl
 
 ## Architecture: hexagonal (ports and adapters)
 
-The core (domain + application) knows nothing about HTTP, Lambda, SQS, MySQL, Anthropic or Telegram. It defines **ports** (TypeScript interfaces). **Adapters** implement them. **Entrypoints** wire adapters into use cases. This is what lets the same use case run behind a local Hono server, a Lambda function, or a test with fakes.
+The core (domain + application) knows nothing about HTTP, Lambda, SQS, MySQL, Anthropic or SES. It defines **ports** (TypeScript interfaces). **Adapters** implement them. **Entrypoints** wire adapters into use cases. This is what lets the same use case run behind a local Hono server, a Lambda function, or a test with fakes.
 
 **Dependency rule:** `domain` imports nothing from the project. `application` imports only `domain`. `adapters` import `application` and `domain`. Only `entrypoints` import adapters. Never import an adapter from the core.
 
@@ -59,7 +65,7 @@ src/
     outbound/             # implement ports
       providers/          # Synthetic / Export / Strava TrainingDataProvider
       llm/                # Anthropic LLMClient, versioned prompts, Zod output schemas
-      notify/             # Telegram Notifier
+      notify/             # SES email Notifier
       persistence/        # Kysely + MySQL repositories
       queue/              # SQS JobQueue
   entrypoints/            # composition roots: lambda-api, lambda-worker, local-api, local-worker, mcp-stdio
@@ -73,9 +79,11 @@ docs/PLAN.md
 
 ## Commands
 
+New machine? Follow `README.md` first.
+
 ```bash
 docker compose up -d                 # mysql 8.4 + localstack (SQS)
-pnpm install
+pnpm install                         # also installs git hooks (prepare script)
 pnpm dev                             # local API on :8000 (Hono, reloads on change)
 pnpm test                            # unit tests, no network
 pnpm test:integration                # needs docker compose mysql
@@ -89,6 +97,7 @@ ngrok http --url=<your-static-domain> 8000   # expose webhook locally
 - **Webhook handler:** GET echoes `{"hub.challenge": ...}` only after a timing-safe check of `hub.verify_token`. POST does an idempotent insert into `webhook_events`, enqueues, and returns 200 quickly (under 2 seconds). No AI or Strava calls inside the request.
 - **Idempotency:** unique key on `webhook_events (subscription_id, object_id, aspect_type, event_time)` with `INSERT ... ON DUPLICATE KEY UPDATE`.
 - **Lambda:** handlers in `src/entrypoints/` stay thin (parse event → call use case → map result). Create DB pools and SDK clients outside the handler so warm invocations reuse them. Worker uses SQS partial batch responses (`batchItemFailures`) and a capped maximum concurrency to protect MySQL.
+- **Email (SES):** send from an address at a verified **domain** identity with DKIM, never from a Gmail/Outlook address (their DMARC policy makes SES-sent mail fail or land in spam). While the SES account is in the sandbox, recipients must be verified too. Feedback links (👍/👎) carry a signed, expiring token and open a page whose button POSTs the vote, because email security scanners automatically follow GET links. Never log message bodies or recipient addresses.
 - **AI output** must validate against a Zod schema. Log model, prompt version, tokens, latency and cost to `ai_calls`. Safety: no medical advice; suggest reducing intensity when the acute:chronic load ratio is above about 1.5.
 - **Secrets** come only from env vars or Secrets Manager. Never commit `.env` or `*.tfvars` with real values; keep `.env.example` current. OAuth tokens are encrypted at rest.
 - **DB:** `utf8mb4`, `DECIMAL` for money. Run `EXPLAIN ANALYZE` on new queries, and show the plan in the PR when adding an index. Migrations must be reversible (every `up` has a working `down`).

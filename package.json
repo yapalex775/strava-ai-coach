@@ -12,6 +12,7 @@
     }
   },
   "scripts": {
+    "prepare": "pre-commit install || echo \"WARNING: pre-commit not found, git hooks NOT installed. See README.md > Prerequisites.\"",
     "dev": "tsx watch --env-file=.env src/entrypoints/local-api.ts",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration --passWithNoTests",
