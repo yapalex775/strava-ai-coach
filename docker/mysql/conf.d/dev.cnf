@@ -1,0 +1,13 @@
+# Local MySQL 8.4 settings. Mirrors what the RDS parameter group will set in Phase 4.
+[mysqld]
+character-set-server = utf8mb4
+collation-server     = utf8mb4_0900_ai_ci
+
+# Slow query log: anything over 0.5s is written to slow.log inside the data volume.
+# Read it with: docker exec coach-mysql tail -f /var/lib/mysql/slow.log
+slow_query_log      = ON
+slow_query_log_file = /var/lib/mysql/slow.log
+long_query_time     = 0.5
+
+# performance_schema powers sys.statements_with_full_table_scans (Phase 2).
+performance_schema = ON

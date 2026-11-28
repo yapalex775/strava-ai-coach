@@ -1,0 +1,44 @@
+# Local dependencies only. The API and worker run on the host (pnpm dev),
+# because in AWS they are Lambda functions, not long-running containers.
+# Credentials below are local-only dev values, never used outside this machine.
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: coach-mysql
+    environment:
+      MYSQL_DATABASE: coach
+      MYSQL_USER: coach
+      MYSQL_PASSWORD: coach # pragma: allowlist secret
+      MYSQL_ROOT_PASSWORD: root # pragma: allowlist secret
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./docker/mysql/conf.d:/etc/mysql/conf.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  localstack:
+    image: localstack/localstack:4
+    container_name: coach-localstack
+    environment:
+      SERVICES: sqs
+      AWS_DEFAULT_REGION: ap-southeast-2
+      # Set in your shell or .env if your LocalStack version asks for one.
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
+    ports:
+      - "4566:4566"
+    volumes:
+      - ./docker/localstack/init/ready.d:/etc/localstack/init/ready.d:ro
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4566/_localstack/init/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  mysql-data:

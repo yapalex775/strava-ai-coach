@@ -1,0 +1,43 @@
+# Hooks that run on `git commit` (install once with: pre-commit install).
+# Run on everything with: pre-commit run --all-files
+# CI runs the same checks in Phase 5; these just catch problems before they leave your machine.
+
+repos:
+  # General hygiene
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+      - id: detect-private-key
+
+  # Secret scanning: blocks commits containing strings that look like credentials.
+  # Known false positives are recorded in .secrets.baseline (regenerate with
+  # `uvx detect-secrets scan > .secrets.baseline`, then review it).
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        args: ["--baseline", ".secrets.baseline"]
+        exclude: pnpm-lock\.yaml$
+
+  # Project tools, run through pnpm so they use the versions in package.json.
+  - repo: local
+    hooks:
+      - id: biome
+        name: biome (lint + format check)
+        entry: pnpm exec biome check --no-errors-on-unmatched --files-ignore-unknown=true
+        language: system
+        types_or: [ts, javascript, json]
+      - id: tsc
+        name: tsc (type check)
+        entry: pnpm exec tsc --noEmit
+        language: system
+        types_or: [ts]
+        pass_filenames: false
+
+  # terraform fmt / validate are added in Phase 4, once there is Terraform code.

@@ -1,0 +1,20 @@
+# Personal Claude instructions
+CLAUDE.local.md
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.tfvars
+
+# Terraform
+.terraform/
+
+# Node
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# OS / editor
+.DS_Store

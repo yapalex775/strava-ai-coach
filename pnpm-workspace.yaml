@@ -1,0 +1,10 @@
+# pnpm settings for this repo (single package, not a monorepo).
+
+# Supply-chain guard: refuse package versions published less than 7 days ago.
+# Most malicious releases are caught and unpublished within days.
+minimumReleaseAge: 10080
+
+# Install scripts are blocked by default; only these packages may run them.
+# esbuild's postinstall checks that its platform binary is present (used by tsx and vitest).
+allowBuilds:
+  esbuild: true

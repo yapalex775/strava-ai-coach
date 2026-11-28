@@ -1,0 +1,37 @@
+{
+  "name": "strava-ai-coach",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AI workout suggestions triggered by Strava webhooks (learning project)",
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "24",
+      "onFail": "download"
+    }
+  },
+  "scripts": {
+    "dev": "tsx watch --env-file=.env src/entrypoints/local-api.ts",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration --passWithNoTests",
+    "test:watch": "vitest --project unit",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "check": "biome check . && tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.19",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.8",
+    "@types/aws-lambda": "^8.10.164",
+    "@types/node": "^24.19.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}

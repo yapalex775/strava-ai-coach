@@ -12,7 +12,7 @@ The owner is building this to get hands-on experience with: webhooks and async p
 
 Strava's API policy (as of late 2026) prohibits using Strava API data in AI applications, including prompts, embeddings and RAG. This covers derived and anonymized data too. The owner is asking Strava for written guidance. Until that guidance arrives:
 
-- **Never send Strava API data to an LLM by default.** The AI layer reads only from a `TrainingDataProvider` interface. Implementations:
+- **Never send Strava API data to an LLM by default.** The AI layer reads only from the `TrainingDataProvider` port. Adapters:
   - `SyntheticProvider`: generated data. **Default for dev, tests and CI.**
   - `ExportProvider`: the owner's own Strava bulk export (local files).
   - `StravaProvider`: real API data. Must be behind the feature flag `ALLOW_STRAVA_DATA_IN_AI=false`, off by default.
@@ -26,52 +26,74 @@ Strava's API policy (as of late 2026) prohibits using Strava API data in AI appl
 
 | Concern | Choice |
 |---|---|
-| Language | Python 3.12+, FastAPI, managed with `uv` |
-| DB | MySQL 8.4 LTS, SQLAlchemy 2.x, Alembic migrations |
-| Queue | SQS in AWS; LocalStack locally |
-| AI | Anthropic API: Sonnet for suggestions, Haiku for cheap steps, behind an `LLMClient` interface |
-| MCP | Python `mcp` SDK; our own server in `app/mcp_server/` |
-| Notifications | Telegram bot first (behind a `Notifier` interface) |
-| Cloud | AWS: API Gateway + Lambda/ECS, RDS MySQL, SQS (+DLQ), Secrets Manager, CloudWatch |
+| Language | TypeScript (strict), Node.js 24 LTS, managed with `pnpm` |
+| HTTP | Hono: the same app runs locally (`@hono/node-server`) and on Lambda (`hono/aws-lambda`) |
+| Validation | Zod (env config, webhook payloads, AI output) |
+| DB | MySQL 8.4 LTS, Kysely + `mysql2`, Kysely migrations (`up` + `down`) |
+| Queue | SQS (+DLQ) in AWS; LocalStack locally |
+| AI | Anthropic API (`@anthropic-ai/sdk`): Sonnet for suggestions, Haiku for cheap steps, behind the `LLMClient` port |
+| MCP | `@modelcontextprotocol/sdk`; our own server in `src/adapters/inbound/mcp/` |
+| Notifications | Telegram bot first (behind the `Notifier` port) |
+| Cloud | AWS: API Gateway HTTP API → Lambda (API), SQS → Lambda (worker), RDS MySQL, Secrets Manager, CloudWatch |
 | IaC | Terraform, S3 backend with `use_lockfile = true` |
 | CI/CD | GitHub Actions, OIDC to AWS (no long-lived keys) |
+| Quality | Biome (lint + format), `tsc --noEmit`, Vitest, pre-commit (detect-secrets) |
 
-## Layout
+## Architecture: hexagonal (ports and adapters)
+
+The core (domain + application) knows nothing about HTTP, Lambda, SQS, MySQL, Anthropic or Telegram. It defines **ports** (TypeScript interfaces). **Adapters** implement them. **Entrypoints** wire adapters into use cases. This is what lets the same use case run behind a local Hono server, a Lambda function, or a test with fakes.
+
+**Dependency rule:** `domain` imports nothing from the project. `application` imports only `domain`. `adapters` import `application` and `domain`. Only `entrypoints` import adapters. Never import an adapter from the core.
 
 ```
-app/
-  api/          # FastAPI: OAuth routes, webhook GET (handshake) + POST (enqueue only)
-  worker/       # consumes queue: refresh token → provider → AI agent → save → notify
-  mcp_server/   # MCP tools: get_recent_activities, get_training_load, get_past_suggestions, get_feedback, save_suggestion
-  providers/    # TrainingDataProvider + Synthetic/Export/Strava implementations
-  ai/           # LLMClient, prompts (versioned), Pydantic output schemas, safety rules
-  notify/       # Notifier interface + Telegram
-  db/           # models, session, repositories
-migrations/     # Alembic
-tests/          # unit/ integration/ evals/
-infra/          # modules/{network,db,queue,compute,secrets,monitoring}  envs/{dev,prod}
+src/
+  domain/                 # pure logic, no I/O: training load (acute/chronic/ratio), safety rules, entities
+  application/
+    ports/                # interfaces: TrainingDataProvider, LLMClient, Notifier, JobQueue, repositories, Clock
+    use-cases/            # e.g. recordWebhookEvent, generateSuggestion, handleDeauthorization
+  adapters/
+    inbound/              # drive the core
+      http/               # Hono app: OAuth routes, webhook GET (handshake) + POST (enqueue only)
+      queue/              # worker: SQS batch → use case, partial batch failures
+      mcp/                # MCP tools: get_recent_activities, get_training_load, get_past_suggestions, get_feedback, save_suggestion
+    outbound/             # implement ports
+      providers/          # Synthetic / Export / Strava TrainingDataProvider
+      llm/                # Anthropic LLMClient, versioned prompts, Zod output schemas
+      notify/             # Telegram Notifier
+      persistence/        # Kysely + MySQL repositories
+      queue/              # SQS JobQueue
+  entrypoints/            # composition roots: lambda-api, lambda-worker, local-api, local-worker, mcp-stdio
+  config/                 # env parsing with Zod
+migrations/               # Kysely migrations
+tests/                    # unit/ integration/ evals/
+docker/                   # local config for mysql and localstack
+infra/                    # modules/{network,db,queue,compute,secrets,monitoring}  envs/{dev,prod}
 docs/PLAN.md
 ```
 
 ## Commands
 
 ```bash
-docker compose up -d                 # mysql, localstack, api, worker
-uv run alembic upgrade head          # apply migrations
-uv run pytest tests/unit             # fast tests, no network
-uv run pytest tests/integration      # needs docker compose mysql
-uv run ruff check . && uv run ruff format --check . && uv run mypy app
-cloudflared tunnel --url http://localhost:8000   # expose webhook locally
+docker compose up -d                 # mysql 8.4 + localstack (SQS)
+pnpm install
+pnpm dev                             # local API on :8000 (Hono, reloads on change)
+pnpm test                            # unit tests, no network
+pnpm test:integration                # needs docker compose mysql
+pnpm check                           # biome + tsc
+pre-commit run --all-files           # all commit hooks
+ngrok http --url=<your-static-domain> 8000   # expose webhook locally
 ```
 
 ## Conventions
 
 - **Webhook handler:** GET echoes `{"hub.challenge": ...}` only after a timing-safe check of `hub.verify_token`. POST does an idempotent insert into `webhook_events`, enqueues, and returns 200 quickly (under 2 seconds). No AI or Strava calls inside the request.
 - **Idempotency:** unique key on `webhook_events (subscription_id, object_id, aspect_type, event_time)` with `INSERT ... ON DUPLICATE KEY UPDATE`.
-- **AI output** must validate against a Pydantic schema. Log model, prompt version, tokens, latency and cost to `ai_calls`. Safety: no medical advice; suggest reducing intensity when the acute:chronic load ratio is above about 1.5.
+- **Lambda:** handlers in `src/entrypoints/` stay thin (parse event → call use case → map result). Create DB pools and SDK clients outside the handler so warm invocations reuse them. Worker uses SQS partial batch responses (`batchItemFailures`) and a capped maximum concurrency to protect MySQL.
+- **AI output** must validate against a Zod schema. Log model, prompt version, tokens, latency and cost to `ai_calls`. Safety: no medical advice; suggest reducing intensity when the acute:chronic load ratio is above about 1.5.
 - **Secrets** come only from env vars or Secrets Manager. Never commit `.env` or `*.tfvars` with real values; keep `.env.example` current. OAuth tokens are encrypted at rest.
-- **DB:** `utf8mb4`, `DECIMAL` for money. Run `EXPLAIN ANALYZE` on new queries, and show the plan in the PR when adding an index. Migrations must be reversible.
-- **Tests:** unit tests mock Strava, LLM and notifier. CI never calls the real LLM, except the nightly eval workflow.
+- **DB:** `utf8mb4`, `DECIMAL` for money. Run `EXPLAIN ANALYZE` on new queries, and show the plan in the PR when adding an index. Migrations must be reversible (every `up` has a working `down`).
+- **Tests:** unit tests use in-memory fakes for ports (Strava, LLM, notifier, queue). CI never calls the real LLM, except the nightly eval workflow.
+- **Dependencies:** pnpm refuses package versions newer than 7 days (`minimumReleaseAge`) to reduce supply-chain risk. Don't bypass it without a reason.
 - **Cost guards:** per-user daily AI call cap; Anthropic Console spend limit; AWS Budget alarm; no NAT Gateway in dev.
 - Keep PRs small and phase-scoped. Follow `docs/PLAN.md` order unless the owner says otherwise.
 
@@ -80,7 +102,7 @@ cloudflared tunnel --url http://localhost:8000   # expose webhook locally
 - [ ] Phase 1: Local setup (OAuth, webhook handshake, Compose)
 - [ ] Phase 2: MySQL schema and tuning
 - [ ] Phase 3: AI + MCP
-- [ ] Phase 4: Terraform
+- [ ] Phase 4: Terraform (deferred by owner; networking decision still open, see PLAN.md)
 - [ ] Phase 5: CI/CD
 - [ ] Phase 6: Hardening
-- [ ] Strava written guidance on AI use: **requested? (owner to update)**
+- [ ] Strava written guidance on AI use: requested 2026-11-28, awaiting reply
